@@ -1,0 +1,1828 @@
+-- Vesper | Roblox client Luau, touch + mouse. No external scripts or asset IDs.
+-- Place identity and F / left click: https://www.roblox.com/games/10449761463/
+-- Skill keys: https://primagames.com/gaming/all-controls-in-roblox-the-strongest-battlegrounds-listed
+-- Version is displayed from the running place. Timings and ranges are tunable
+-- starting values. Character timings and hitboxes need in-game measurement.
+-- Collapse to play. Open, focus loss or chat pauses control. X unloads.
+local Players = game:GetService("Players")
+local Run = game:GetService("RunService")
+local Input = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
+local World = game:GetService("Workspace")
+local profile = {
+    place = 10449761463,
+    keys = {
+        Block = Enum.KeyCode.F,
+        [1] = Enum.KeyCode.One,
+        [2] = Enum.KeyCode.Two,
+        [3] = Enum.KeyCode.Three,
+        [4] = Enum.KeyCode.Four,
+    },
+    -- Delays in seconds after the preceding press. M1 denotes a basic punch.
+    combos = {
+        {
+            name = "Strike",
+            steps = {
+                { "M1", 0.36 },
+                { "M1", 0.36 },
+                { "M1", 0.42 },
+                { 2, 0.94 },
+                { 1, 1.05 },
+                { 3, 0.94 },
+                { 4, 1.2 },
+            },
+        },
+        { name = "Skills", steps = { { 1, 0.58 }, { 2, 0.58 }, { 3, 0.58 }, { 4, 0.58 } } },
+        { name = "Melee", steps = { { "M1", 0.37 }, { "M1", 0.37 }, { "M1", 0.37 }, { "M1", 0.95 } } },
+    },
+}
+if not Run:IsClient() or game.PlaceId ~= profile.place then
+    warn("[Vesper] Requires The Strongest Battlegrounds, place " .. profile.place)
+    return
+end
+local me = Players.LocalPlayer
+local playerGui = me and me:WaitForChild("PlayerGui", 10)
+if not playerGui then
+    warn("[Vesper] No local PlayerGui")
+    return
+end
+local guiName = "VesperTSB_" .. profile.place
+local old = playerGui:FindFirstChild(guiName)
+if old then
+    local exit = old:FindFirstChild("UnloadVesper")
+    if not (exit and exit:IsA("BindableFunction") and exit:Invoke()) then
+        warn("[Vesper] Cannot unload the existing panel. Start cancelled.")
+        return
+    end
+end
+
+local function make(class, parent, props)
+    local obj = Instance.new(class)
+    for k, v in pairs(props) do
+        obj[k] = v
+    end
+    obj.Parent = parent
+    return obj
+end
+local function disconnectAll(list)
+    for _, c in ipairs(list) do
+        c:Disconnect()
+    end
+    table.clear(list)
+end
+local connections = {}
+local function listen(signal, fn)
+    table.insert(connections, signal:Connect(fn))
+end
+local function guiLayer(name, order)
+    return make("ScreenGui", playerGui, {
+        Name = name,
+        DisplayOrder = order,
+        ResetOnSpawn = false,
+        ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    })
+end
+local gui = guiLayer(guiName, 40)
+local overlay = guiLayer(guiName .. "_Players", 12)
+local exit = make("BindableFunction", gui, { Name = "UnloadVesper" })
+local cfg = {
+    guard = false,
+    combo = false,
+    drive = false,
+    farm = false,
+    fly = false,
+    speed = false,
+    jump = false,
+    clip = false,
+    esp = false,
+    boxes = true,
+    names = true,
+    health = true,
+    distance = true,
+    hertz = 30,
+    maxDisplay = 300,
+    palette = 1,
+    guardRange = 11,
+    holdMs = 320,
+    strict = false,
+    sequence = 1,
+    pace = 100,
+    reach = 6,
+    range = 140,
+    gap = 4,
+    lowest = false,
+    walk = 28,
+    height = 13,
+    flight = 38,
+}
+local flags = { "guard", "combo", "drive", "farm", "fly", "speed", "jump", "clip", "esp" }
+local app = {
+    open = true,
+    focused = true,
+    dead = false,
+    running = false,
+    notice = "",
+    noticeUntil = 0,
+    learnUntil = 0,
+    learned = {},
+    count = 0,
+    touches = {},
+    nextPress = 0,
+    nextWarp = 0,
+    step = 1,
+    lastScan = -math.huge,
+    lastDraw = -math.huge,
+    mode = "Idle",
+}
+local function notify(msg, duration)
+    app.notice, app.noticeUntil = msg, os.clock() + (duration or 3)
+end
+local function canPlay()
+    return not app.dead
+        and app.focused
+        and not app.open
+        and not app.pick
+        and not GuiService.MenuIsOpen
+        and not Input:GetFocusedTextBox()
+end
+
+-- Right-handed Roblox space, Y up. Facing uses the horizontal component
+-- of LookVector (local -Z). Distances are studs. No raw matrix layout.
+local zero, up = Vector3.zero, Vector3.yAxis
+local function sane(v)
+    return math.abs(v.X) < 1e6 and math.abs(v.Y) < 1e6 and math.abs(v.Z) < 1e6
+end
+local function flat(v)
+    return Vector3.new(v.X, 0, v.Z)
+end
+local function unit(v)
+    local d = v.Magnitude
+    if d > 0.0001 and d < 1e6 then return v / d end
+    return zero
+end
+local function body(player)
+    local model = player.Character
+    if not model or not model:IsDescendantOf(World) then return end
+    local h = model:FindFirstChildOfClass("Humanoid")
+    local root = model:FindFirstChild("HumanoidRootPart")
+    if
+        not (h and h.Health > 0 and h.Health < math.huge and root and root:IsA("BasePart") and sane(root.Position))
+    then
+        return
+    end
+    return model, h, root
+end
+local function foe(p, model)
+    return p ~= me
+        and p.Parent == Players
+        and not model:FindFirstChildOfClass("ForceField")
+        and (p.Neutral or me.Neutral or not me.Team or p.Team ~= me.Team)
+end
+
+-- Each animation subscription belongs to exactly one character generation.
+local peers = {}
+local priorities = {
+    [Enum.AnimationPriority.Action] = true,
+    [Enum.AnimationPriority.Action2] = true,
+    [Enum.AnimationPriority.Action3] = true,
+    [Enum.AnimationPriority.Action4] = true,
+}
+local function actionId(track)
+    local anim = track.Animation
+    if not anim or track.Looped or not priorities[track.Priority] then return nil end
+    return string.match(anim.AnimationId, "%d+")
+end
+local function observe(r, animator)
+    if r.animator == animator then return end
+    if r.animConnection then
+        r.animConnection:Disconnect()
+        r.animConnection = nil
+    end
+    r.animator, r.threatUntil, r.swing = animator, 0, nil
+    if animator then
+        r.animConnection = animator.AnimationPlayed:Connect(function(track)
+            if app.dead or not app.running or r.animator ~= animator then return end
+            local now = os.clock()
+            if r.player == me then
+                if now > app.learnUntil then return end
+                local id = actionId(track)
+                if id then
+                    if not app.learned[id] then
+                        app.learned[id] = true
+                        app.count += 1
+                    end
+                    app.learnUntil = 0
+                    notify("Learned swing " .. app.count)
+                end
+            elseif cfg.guard and app.learnUntil <= now then
+                local id = actionId(track)
+                if id and (not cfg.strict or app.learned[id]) then
+                    r.swing, r.threatUntil = track, now + cfg.holdMs / 1000
+                end
+            end
+        end)
+    end
+end
+local function clearPeer(r)
+    observe(r, nil)
+    if r.marker then
+        r.marker.frame:Destroy()
+        r.marker = nil
+    end
+    r.model, r.root, r.h, r.bounds = nil, nil, nil, nil
+end
+local function addPeer(p)
+    if not peers[p] then peers[p] = { player = p, threatUntil = 0 } end
+end
+listen(Players.PlayerAdded, addPeer)
+listen(Players.PlayerRemoving, function(p)
+    local r = peers[p]
+    if r then
+        clearPeer(r)
+        peers[p] = nil
+    end
+    if app.target == r then app.target = nil end
+end)
+for _, p in ipairs(Players:GetPlayers()) do
+    addPeer(p)
+end
+local function live(r)
+    if
+        not r
+        or not r.root
+        or r.player.Parent ~= Players
+        or r.player.Character ~= r.model
+        or r.root.Parent ~= r.model
+        or r.h.Parent ~= r.model
+        or not r.model:IsDescendantOf(World)
+        or not (r.h.Health > 0 and r.h.Health < math.huge)
+        or not sane(r.root.Position)
+    then
+        return false
+    end
+    return true
+end
+local function refreshPeer(r, watch)
+    local model, h, root = body(r.player)
+    if r.model ~= model or r.root ~= root or r.h ~= h then
+        clearPeer(r)
+        r.model, r.root, r.h = model, root, h
+    end
+    observe(r, watch and h and h:FindFirstChildOfClass("Animator") or nil)
+end
+
+-- Only public controls. VirtualInput is a testing API and can be absent or
+-- reject events. The other route requires an actual Tool chosen by the user.
+local vi, canvas
+local function probeInput()
+    local ok, value = pcall(function()
+        return Input:CreateVirtualInput()
+    end)
+    vi = ok and value or nil
+    app.safeInput = false
+    if vi then
+        app.safeInput = pcall(function()
+            vi.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+        end)
+    end
+end
+probeInput()
+-- A touch binding keeps the selected game button itself, never a fixed
+-- coordinate. Rotation and UI scaling can move a button between presses.
+local binds = {} -- nil: default, false: off, string: Tool, table: touch binding
+local function touchControl(point)
+    for _, obj in ipairs(playerGui:GetGuiObjectsAtPosition(point.X, point.Y)) do
+        if obj:IsDescendantOf(gui) then
+            if obj.Active or obj:IsA("GuiButton") then return nil end
+        elseif obj:IsA("GuiButton") then
+            if obj.Visible and obj.Active then return obj end
+            return nil
+        elseif obj:IsA("TextBox") or obj.Active then
+            return nil
+        end
+    end
+    return nil
+end
+local function touchPoint(bind)
+    local button = bind.button
+    if not (vi and app.safeInput and button:IsDescendantOf(playerGui) and button.Visible and button.Active) then
+        return nil
+    end
+    local pos, size = button.AbsolutePosition, button.AbsoluteSize
+    if size.X <= 0 or size.Y <= 0 then return nil end
+    local point = pos + Vector2.new(size.X * bind.x, size.Y * bind.y)
+    local view = canvas.AbsoluteSize
+    if point.X < 0 or point.Y < 0 or point.X >= view.X or point.Y >= view.Y then return nil end
+    if touchControl(point) ~= button then return nil end
+    return point
+end
+local function toolIn(parent, name)
+    if not parent then return nil end
+    for _, v in ipairs(parent:GetChildren()) do
+        if v:IsA("Tool") and v.Name == name then return v end
+    end
+    return nil
+end
+local function findTool(name)
+    return toolIn(me.Character, name) or toolIn(me:FindFirstChildOfClass("Backpack"), name)
+end
+local function toolNames()
+    local unique, names = {}, {}
+    local function scan(parent)
+        if not parent then return end
+        for _, tool in ipairs(parent:GetChildren()) do
+            if tool:IsA("Tool") and not unique[tool.Name] then
+                unique[tool.Name] = true
+                table.insert(names, tool.Name)
+            end
+        end
+    end
+    scan(me.Character)
+    scan(me:FindFirstChildOfClass("Backpack"))
+    table.sort(names)
+    return names
+end
+local function usable(action)
+    local bind = binds[action]
+    if bind == nil then return vi ~= nil end
+    if bind == false then return false end
+    if type(bind) == "table" then return vi ~= nil and app.safeInput and bind.button:IsDescendantOf(playerGui) end
+    local tool = findTool(bind)
+    return tool and (not tool.RequiresHandle or tool:FindFirstChild("Handle") ~= nil)
+end
+local function hasSequence(farm)
+    local chain = profile.combos[cfg.sequence].steps
+    for _, s in ipairs(chain) do
+        if (not farm or type(s[1]) == "number") and usable(s[1]) then return true end
+    end
+    return false
+end
+local function release()
+    local hold = app.held
+    if not hold then return true end
+    local ok, err = pcall(function()
+        if hold.tool then
+            if hold.tool.Parent then hold.tool:Deactivate() end
+            if
+                hold.h.Parent == hold.model
+                and hold.model == me.Character
+                and hold.equipped
+                and hold.tool.Parent == hold.model
+            then
+                if
+                    hold.previous
+                    and hold.previous.Parent == me:FindFirstChildOfClass("Backpack")
+                    and hold.previous.Parent
+                then
+                    hold.h:EquipTool(hold.previous)
+                else
+                    hold.h:UnequipTools()
+                end
+            end
+        elseif hold.touch then
+            hold.input:SendTouch(1, Enum.UserInputState.End, hold.point)
+        elseif hold.point then
+            hold.input:SendMouseButton(hold.point, Enum.UserInputType.MouseButton1, false, 0)
+        else
+            hold.input:SendKey(false, hold.key, false)
+        end
+    end)
+    if ok or hold.tool then app.held = nil end
+    if not ok then
+        if not hold.failed then warn("[Vesper] Input release failed", err) end
+        hold.failed = true
+        hold.retryAt = os.clock() + 0.18
+        notify("Release pending", 1)
+    end
+    return ok
+end
+local function invalidateInput(err)
+    warn("[Vesper] Input refused", err)
+    vi = nil
+    cfg.guard, cfg.combo, cfg.farm = false, false, false
+    notify("Input refused · check bindings", 5)
+end
+local function freePoint()
+    local cam = World.CurrentCamera
+    if not cam then return end
+    local size = app.safeInput and canvas.AbsoluteSize or cam.ViewportSize
+    if size.X < 100 or size.Y < 100 then return end
+    local topLeft = GuiService:GetGuiInset()
+    local point = Vector2.new(math.floor(size.X / 2), math.floor(size.Y / 2))
+    local guiPoint = app.safeInput and point or point - topLeft
+    for _, v in ipairs(playerGui:GetGuiObjectsAtPosition(guiPoint.X, guiPoint.Y)) do
+        if v:IsA("GuiButton") or v:IsA("TextBox") or v.Active then return end
+    end
+    return point
+end
+local function press(action, untilTime, self, enemy)
+    if
+        app.held
+        or not canPlay()
+        or not live(self)
+        or not live(enemy)
+        or not foe(enemy.player, enemy.model)
+        or not usable(action)
+    then
+        return false
+    end
+    local maxRange = action == "Block" and cfg.guardRange + 3 or cfg.reach
+    if (enemy.root.Position - self.root.Position).Magnitude > maxRange then return false end
+    local hold = {
+        action = action,
+        enemy = enemy,
+        enemyModel = enemy.model,
+        untilTime = untilTime,
+        model = self.model,
+        h = self.h,
+    }
+    local binding = binds[action]
+    if type(binding) == "string" then
+        local tool = findTool(binding)
+        if not tool or not tool.Enabled then return false end
+        hold.tool, hold.previous = tool, self.model:FindFirstChildOfClass("Tool")
+        hold.equipped = tool.Parent ~= self.model
+        app.held = hold
+        local ok, err = pcall(function()
+            if hold.equipped then self.h:EquipTool(tool) end
+            if tool.Parent ~= self.model or not live(enemy) or not canPlay() then
+                error("Tool not equipped or target lost")
+            end
+            tool:Activate()
+        end)
+        if not ok then
+            release()
+            warn("[Vesper] Tool activation failed", err)
+            notify("Tool unavailable")
+            return false
+        end
+    else
+        hold.input = vi
+        if type(binding) == "table" then
+            hold.touch = true
+            hold.point = touchPoint(binding)
+            if not hold.point then
+                notify("Button hidden", 1)
+                return false
+            end
+        elseif action == "M1" then
+            if Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return false end
+            hold.point = freePoint()
+            if not hold.point then return false end
+        else
+            hold.key = profile.keys[action]
+            if not hold.key or Input:IsKeyDown(hold.key) then return false end
+        end
+        local ok, err = pcall(function()
+            if hold.touch then
+                vi:SendTouch(1, Enum.UserInputState.Begin, hold.point)
+            elseif hold.point then
+                vi:SendMouseButton(hold.point, Enum.UserInputType.MouseButton1, true, 0)
+            else
+                vi:SendKey(true, hold.key, false)
+            end
+        end)
+        if not ok then
+            invalidateInput(err)
+            return false
+        end
+        app.held = hold
+    end
+    return true
+end
+local function nextAttack(index)
+    local chain = profile.combos[cfg.sequence].steps
+    for _ = 1, #chain do
+        local step = chain[index]
+        index = index % #chain + 1
+        if usable(step[1]) then return step[1], step[2] * 100 / cfg.pace, index end
+    end
+    return nil
+end
+
+-- Reverse only properties still carrying the value last written here.
+local saved = {}
+local function change(obj, prop, value)
+    local entry = saved[prop]
+    if entry and (entry.obj ~= obj or value == nil) then
+        if entry.obj.Parent and entry.obj[prop] == entry.last then entry.obj[prop] = entry.before end
+        saved[prop] = nil
+        entry = nil
+    end
+    if value == nil then return end
+    if not entry then
+        entry = { obj = obj, before = obj[prop] }
+        saved[prop] = entry
+    elseif obj[prop] ~= entry.last then
+        entry.before = obj[prop]
+    end
+    if obj[prop] ~= value then obj[prop] = value end
+    entry.last = obj[prop]
+end
+local collisions = {}
+local function unclip(part)
+    if collisions[part] ~= nil and part.Parent and not part.CanCollide then part.CanCollide = collisions[part] end
+    collisions[part] = nil
+end
+local function clip(model)
+    if app.clipModel ~= model then
+        if app.addPart then
+            app.addPart:Disconnect()
+            app.removePart:Disconnect()
+            app.addPart, app.removePart = nil, nil
+        end
+        for part in pairs(collisions) do
+            unclip(part)
+        end
+        app.clipModel = model
+        if model then
+            local function remember(part)
+                if part:IsA("BasePart") and collisions[part] == nil then collisions[part] = part.CanCollide end
+            end
+            for _, part in ipairs(model:GetDescendants()) do
+                remember(part)
+            end
+            app.addPart = model.DescendantAdded:Connect(remember)
+            app.removePart = model.DescendantRemoving:Connect(unclip)
+        end
+    end
+    for part in pairs(collisions) do
+        if part.Parent and part.CanCollide then
+            collisions[part] = true
+            part.CanCollide = false
+        end
+    end
+end
+local function flight(root, direction)
+    if app.velocity and (app.velocity.Parent ~= root or app.attachment.Parent ~= root or not root) then
+        app.velocity:Destroy()
+        app.attachment:Destroy()
+        app.velocity, app.attachment = nil, nil
+    end
+    if not root then return end
+    if not app.velocity then
+        app.attachment = make("Attachment", root, { Name = "VesperAnchor" })
+        app.velocity = make("LinearVelocity", root, {
+            Name = "VesperFlight",
+            Attachment0 = app.attachment,
+            RelativeTo = Enum.ActuatorRelativeTo.World,
+            ForceLimitsEnabled = false,
+            VelocityConstraintMode = Enum.VelocityConstraintMode.Vector,
+            VectorVelocity = zero,
+        })
+    end
+    local y = (app.touches.up and 1 or 0) - (app.touches.down and 1 or 0)
+    local v = flat(direction) + up * y
+    if not sane(v) then v = zero end
+    app.velocity.VectorVelocity = v / math.max(1, v.Magnitude) * cfg.flight
+end
+local function move(h, dir)
+    if app.walking and (not dir or h ~= app.walking) then
+        if app.walking.Parent then app.walking:Move(zero, false) end
+        app.walking = nil
+    end
+    if dir then
+        h:Move(dir, false)
+        app.walking = h
+    end
+end
+local function resetMotion()
+    move(nil, nil)
+    flight(nil)
+    clip(nil)
+    for prop in pairs(saved) do
+        change(nil, prop, nil)
+    end
+    table.clear(app.touches)
+    app.root = nil
+end
+local function features(self)
+    local h, root = self.h, self.root
+    change(h, "WalkSpeed", cfg.speed and cfg.walk or nil)
+    change(h, "JumpHeight", cfg.jump and not h.UseJumpPower and cfg.height or nil)
+    change(
+        h,
+        "JumpPower",
+        cfg.jump and h.UseJumpPower and math.sqrt(2 * math.max(0, World.Gravity) * cfg.height) or nil
+    )
+    clip(cfg.clip and self.model or nil)
+    flight(cfg.fly and root or nil, h.MoveDirection)
+end
+
+local ray = RaycastParams.new()
+ray.FilterType = Enum.RaycastFilterType.Exclude
+ray.RespectCanCollide = true
+ray.IgnoreWater = true
+local boxQuery = OverlapParams.new()
+boxQuery.FilterType = Enum.RaycastFilterType.Exclude
+boxQuery.RespectCanCollide = true
+boxQuery.MaxParts = 1
+local function clearLine(self, r)
+    ray.FilterDescendantsInstances = { self.model, r.model }
+    return not World:Raycast(self.root.Position, r.root.Position - self.root.Position, ray)
+end
+local function inRange(self, r, limit)
+    return live(r) and foe(r.player, r.model) and (r.root.Position - self.root.Position).Magnitude <= limit
+end
+local function choose(self)
+    local limit = (cfg.drive or cfg.farm) and cfg.range or cfg.reach
+    local best, score = nil, math.huge
+    for p, r in pairs(peers) do
+        if p ~= me and inRange(self, r, limit) then
+            local d = (self.root.Position - r.root.Position).Magnitude
+            local rank = d
+            if cfg.lowest and cfg.farm then
+                rank += limit * 4 * math.clamp(r.h.Health / math.max(1, r.h.MaxHealth), 0, 1)
+            end
+            if r == app.target then
+                rank *= 0.80
+            end
+            if rank < score and (cfg.farm or clearLine(self, r)) then
+                best, score = r, rank
+            end
+        end
+    end
+    return best
+end
+local function threatens(toMe, look, approach, range)
+    local horizontal = unit(flat(toMe))
+    if math.abs(toMe.Y) > 6 or horizontal == zero or unit(flat(look)):Dot(horizontal) < 0.40 then return false end
+    -- Up to 90 ms of closing motion, capped at three studs.
+    local lead = math.clamp(approach:Dot(horizontal) * 0.09, 0, 3)
+    return toMe.Magnitude <= range + lead
+end
+local function threat(self, now)
+    if not cfg.guard then return end
+    local closest, distance = nil, math.huge
+    for p, r in pairs(peers) do
+        if
+            p ~= me
+            and r.threatUntil > now
+            and r.swing
+            and r.swing.IsPlaying
+            and inRange(self, r, cfg.guardRange + 3)
+        then
+            local delta = self.root.Position - r.root.Position
+            if
+                delta.Magnitude < distance
+                and threatens(
+                    delta,
+                    r.root.CFrame.LookVector,
+                    r.root.AssemblyLinearVelocity - self.root.AssemblyLinearVelocity,
+                    cfg.guardRange
+                )
+                and clearLine(self, r)
+            then
+                closest, distance = r, delta.Magnitude
+            end
+        end
+    end
+    return closest
+end
+local function face(root, pos)
+    local f = unit(flat(pos - root.Position))
+    if f ~= zero and root.CFrame.LookVector:Dot(f) < 0.99999 then
+        root.CFrame = CFrame.lookAt(root.Position, root.Position + f, up)
+    end
+end
+local function behind(target, forward, gap, side)
+    local f = unit(flat(forward))
+    if f == zero then return nil end
+    return target - f * gap + f:Cross(up) * side
+end
+local sides = { 0, 0.6, -0.6 }
+local function positionBehind(self, r)
+    local pos = r.root.Position
+    local ignore = { self.model, r.model }
+    ray.FilterDescendantsInstances = ignore
+    boxQuery.FilterDescendantsInstances = ignore
+    local halfHeight = self.root.Size.Y / 2 + self.h.HipHeight
+    if self.h.RigType == Enum.HumanoidRigType.R6 then
+        local leg = self.model:FindFirstChild("Left Leg")
+        if leg and leg:IsA("BasePart") then
+            halfHeight += leg.Size.Y
+        end
+    end
+    if not (halfHeight > 0 and halfHeight < 18) then return false end
+    local gap = math.min(cfg.gap, cfg.reach - 0.6)
+    for _, side in ipairs(sides) do
+        local offset = gap * side
+        local point = behind(pos, r.root.CFrame.LookVector, math.sqrt(gap * gap - offset * offset), offset)
+        if not point then return false end
+        local hit = World:Raycast(point + up * 2, -up * (halfHeight + 6), ray)
+        if hit and hit.Normal.Y >= 0.65 then
+            local dest = hit.Position + up * (halfHeight + 0.08)
+            local cf = CFrame.lookAt(dest, Vector3.new(pos.X, dest.Y, pos.Z), up)
+            if
+                sane(dest)
+                and (dest - pos).Magnitude <= cfg.reach
+                and not World:Raycast(dest, pos - dest, ray)
+                and #World:GetPartBoundsInBox(cf, self.root.Size + Vector3.new(0.45, 0.65, 0.45), boxQuery)
+                    == 0
+            then
+                if (self.root.Position - dest).Magnitude > 0.85 then self.root.CFrame = cf end
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function pause()
+    app.running = false
+    release()
+    resetMotion()
+    app.target, app.step, app.nextPress, app.nextWarp = nil, 1, 0, 0
+    app.mode = "Paused"
+    app.lastScan = -math.huge
+    for _, r in pairs(peers) do
+        r.threatUntil, r.swing = 0, nil
+        observe(r, nil)
+    end
+end
+local function controls(self, now, scan)
+    if app.held then
+        local hold = app.held
+        if hold.failed then return end
+        local range = hold.action == "Block" and cfg.guardRange + 3 or cfg.reach
+        if
+            now >= hold.untilTime
+            or hold.model ~= self.model
+            or hold.enemy.model ~= hold.enemyModel
+            or not inRange(self, hold.enemy, range)
+            or not clearLine(self, hold.enemy)
+        then
+            release()
+        end
+    end
+    if app.learnUntil > now then
+        app.mode = "Use one attack"
+        move(nil, nil)
+        change(self.h, "AutoRotate", nil)
+        return
+    end
+    local danger = threat(self, now)
+    if danger then
+        move(nil, nil)
+        change(self.h, "AutoRotate", false)
+        face(self.root, danger.root.Position)
+        if app.held and app.held.action ~= "Block" then release() end
+        if app.held and app.held.action == "Block" then
+            app.held.enemy, app.held.enemyModel = danger, danger.model
+            app.held.untilTime = danger.threatUntil
+        elseif not app.held and now >= (app.tryGuard or 0) then
+            app.tryGuard = now + 0.075
+            press("Block", danger.threatUntil, self, danger)
+        end
+        app.mode = app.held and "Blocking" or "Check block"
+        app.nextPress = now + 0.1
+        return
+    end
+    if app.held and app.held.action == "Block" then release() end
+    local attacking = cfg.farm or cfg.combo
+    local track = cfg.drive or attacking
+    if scan or not track then
+        local target = track and choose(self) or nil
+        if app.target ~= target then
+            release()
+            app.target, app.step, app.nextWarp = target, 1, 0
+        end
+    end
+    local enemy = app.target
+    if not inRange(self, enemy, (cfg.drive or cfg.farm) and cfg.range or cfg.reach) then
+        if app.held then release() end
+        app.target = nil
+        move(nil, nil)
+        change(self.h, "AutoRotate", nil)
+        app.mode = track and "Searching" or (cfg.guard and "Watching" or "Ready")
+        return
+    end
+    if cfg.farm and scan and not hasSequence(true) then
+        cfg.farm = false
+        release()
+        notify("Bind a skill first")
+        return
+    end
+    if cfg.farm and now >= app.nextWarp then
+        app.nextWarp = now + 0.12
+        app.slot = positionBehind(self, enemy)
+    end
+    if cfg.farm and not app.slot then
+        move(nil, nil)
+        release()
+        change(self.h, "AutoRotate", nil)
+        app.mode = "No clear spot"
+        return
+    end
+    local delta = enemy.root.Position - self.root.Position
+    local d = delta.Magnitude
+    local closing = cfg.drive and flat(delta).Magnitude > math.min(cfg.gap, cfg.reach - 0.6)
+    move(self.h, cfg.drive and (closing and unit(flat(delta)) or zero) or nil)
+    change(self.h, "AutoRotate", false)
+    face(self.root, enemy.root.Position)
+    app.mode = enemy.player.DisplayName
+    if not attacking or app.held or now < app.nextPress or d > cfg.reach or not clearLine(self, enemy) then
+        return
+    end
+    local action, delay, nextIndex = nextAttack(app.step)
+    if not action then
+        cfg.combo, cfg.farm = false, false
+        notify("No usable bindings")
+        return
+    end
+    app.step = nextIndex
+    if press(action, now + 0.075, self, enemy) then
+        app.nextPress = now + delay
+    else
+        app.nextPress = now + 0.16
+    end
+end
+local function simulate()
+    local now = os.clock()
+    if app.held and app.held.failed and now >= app.held.retryAt then release() end
+    local enabled = cfg.guard or cfg.combo or cfg.drive or cfg.farm or cfg.speed or cfg.jump or cfg.fly or cfg.clip
+    local play = canPlay() and (enabled or app.learnUntil > now)
+    if not play and app.running then pause() end
+    local scan = now - app.lastScan >= 0.10
+    local self = peers[me]
+    if scan and (play or cfg.esp) then
+        app.lastScan = now
+        local trackOthers = cfg.esp or (play and (cfg.guard or cfg.drive or cfg.combo or cfg.farm))
+        if self then refreshPeer(self, play and app.learnUntil > now) end
+        if trackOthers then
+            for p, r in pairs(peers) do
+                if p ~= me then refreshPeer(r, play and cfg.guard) end
+            end
+        end
+    end
+    if not play then return end
+    if not live(self) or self.root.Anchored or self.h.Sit then
+        if app.running then pause() end
+        app.mode = "Waiting"
+        return
+    end
+    if app.root and app.root ~= self.root then
+        pause()
+        return
+    end
+    app.root = self.root
+    app.running = true
+    features(self)
+    controls(self, now, scan)
+end
+
+-- Native GUI only. WorldToScreenPoint and both layers use the same inset.
+local rgb = Color3.fromRGB
+local U = UDim2.new
+local px = UDim2.fromOffset
+local full = UDim2.fromScale(1, 1)
+local theme = {
+    bg = rgb(15, 17, 29),
+    card = rgb(28, 31, 49),
+    muted = rgb(168, 175, 207),
+    ink = rgb(246, 245, 255),
+    violet = rgb(174, 157, 255),
+    jade = rgb(100, 233, 206),
+    peach = rgb(255, 191, 139),
+    rose = rgb(255, 145, 163),
+    line = rgb(53, 56, 81),
+}
+local accents = { theme.jade, theme.violet, rgb(255, 153, 190) }
+local function round(obj, r)
+    make("UICorner", obj, { CornerRadius = UDim.new(0, r) })
+    return obj
+end
+local function outline(obj, color, alpha)
+    return make(
+        "UIStroke",
+        obj,
+        { Color = color, Thickness = 1, Transparency = alpha or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }
+    )
+end
+local function gradient(obj, from, to, angle)
+    return make("UIGradient", obj, { Color = ColorSequence.new(from, to), Rotation = angle or 0 })
+end
+local function frame(parent, name, pos, size, color, radius, alpha)
+    local f = make("Frame", parent, {
+        Name = name,
+        Position = pos,
+        Size = size,
+        BorderSizePixel = 0,
+        BackgroundColor3 = color or theme.bg,
+        BackgroundTransparency = alpha or (color and 0 or 1),
+    })
+    if radius then round(f, radius) end
+    return f
+end
+local function label(parent, name, value, pos, size, n, color, bold, center)
+    return make("TextLabel", parent, {
+        Name = name,
+        BackgroundTransparency = 1,
+        Position = pos,
+        Size = size,
+        Text = value,
+        TextColor3 = color or theme.ink,
+        Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium,
+        TextSize = n,
+        TextXAlignment = center and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+end
+local function animate(obj, props, duration)
+    local tween = TweenService:Create(
+        obj,
+        TweenInfo.new(duration or 0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+        props
+    )
+    tween:Play()
+    return tween
+end
+local function marker()
+    local root = frame(overlay, "Player", px(0, 0), px(0, 0))
+    local rect = frame(root, "Corners", px(0, 0), full)
+    local edges = {}
+    for x = 0, 1 do
+        for y = 0, 1 do
+            for i = 1, 2 do
+                local edge =
+                    frame(rect, "Edge", U(x, 0, y, 0), i == 1 and U(0.30, 1, 0, 2) or U(0, 2, 0.19, 1), theme.jade)
+                edge.AnchorPoint = Vector2.new(x, y)
+                outline(edge, theme.bg, 0.56)
+                table.insert(edges, edge)
+            end
+        end
+    end
+    local tag = frame(root, "Tag", U(0.5, 0, 0, -27), px(146, 22), theme.bg, 7, 0.10)
+    tag.AnchorPoint = Vector2.new(0.5, 0)
+    local border = outline(tag, theme.jade, 0.30)
+    local title = label(tag, "PlayerName", "", px(5, 0), U(1, -10, 1, 0), 12, theme.ink, true, true)
+    local base = frame(root, "Health", U(0, -1, 1, 5), U(1, 2, 0, 5), theme.bg, 3, 0.06)
+    local bar = frame(base, "Remaining", px(1, 1), U(1, -2, 1, -2), theme.jade, 3)
+    return {
+        frame = root,
+        rect = rect,
+        edges = edges,
+        tag = tag,
+        title = title,
+        border = border,
+        base = base,
+        bar = bar,
+    }
+end
+local signs = {}
+for _, x in ipairs({ -0.5, 0.5 }) do
+    for _, y in ipairs({ -0.5, 0.5 }) do
+        for _, z in ipairs({ -0.5, 0.5 }) do
+            table.insert(signs, Vector3.new(x, y, z))
+        end
+    end
+end
+local function project(cam, cf, size, viewport)
+    local left, top, right, bottom = math.huge, math.huge, -math.huge, -math.huge
+    for _, sign in ipairs(signs) do
+        local v = cam:WorldToScreenPoint(cf * (size * sign))
+        if v.Z <= 0.05 or not sane(v) then return nil end
+        left, top = math.min(left, v.X), math.min(top, v.Y)
+        right, bottom = math.max(right, v.X), math.max(bottom, v.Y)
+    end
+    if
+        left >= viewport.X
+        or top >= viewport.Y
+        or right <= 0
+        or bottom <= 0
+        or right - left < 3
+        or bottom - top < 4
+        or bottom - top > viewport.Y * 3
+    then
+        return nil
+    end
+    return math.floor(left),
+        math.floor(top),
+        math.ceil(right) - math.floor(left),
+        math.ceil(bottom) - math.floor(top)
+end
+local function drawPlayer(r, cam, origin, viewport, now)
+    if not live(r) then return false end
+    local rootCf = r.root.CFrame
+    local d = (rootCf.Position - origin).Magnitude
+    if d > cfg.maxDisplay then return false end
+    if not r.bounds or now >= r.bounds.nextAt then
+        local cf, size = r.model:GetBoundingBox()
+        if not sane(size) or math.min(size.X, size.Y, size.Z) <= 0 or math.max(size.X, size.Y, size.Z) > 64 then
+            return false
+        end
+        r.bounds = { relative = rootCf:ToObjectSpace(cf), size = size, nextAt = now + 0.15 }
+    end
+    local x, y, w, h = project(cam, rootCf * r.bounds.relative, r.bounds.size, viewport)
+    if not x then return false end
+    if not r.marker then r.marker = marker() end
+    local m = r.marker
+    if x ~= m.x or y ~= m.y then
+        m.frame.Position = px(x, y)
+        m.x, m.y = x, y
+    end
+    if w ~= m.w or h ~= m.h then
+        m.frame.Size = px(w, h)
+        m.w, m.h = w, h
+    end
+    local color = app.target == r and theme.peach or accents[cfg.palette]
+    if m.color ~= color then
+        for _, edge in ipairs(m.edges) do
+            edge.BackgroundColor3 = color
+        end
+        m.border.Color = color
+        m.color = color
+    end
+    m.rect.Visible = cfg.boxes
+    m.tag.Visible = cfg.names or cfg.distance
+    if m.tag.Visible then
+        local width = cfg.names and 146 or 66
+        if width ~= m.tagWidth then
+            m.tag.Size = px(width, 22)
+            m.tagWidth = width
+        end
+        local left = math.min(width / 2, viewport.X / 2)
+        local tx = math.clamp(x + w / 2, left, viewport.X - left) - x
+        local ty = math.clamp(y - 27, 0, math.max(0, viewport.Y - 22)) - y
+        if tx ~= m.tagX or ty ~= m.tagY then
+            m.tag.Position = px(tx, ty)
+            m.tagX, m.tagY = tx, ty
+        end
+        local name = cfg.names and r.player.DisplayName or ""
+        if cfg.distance then
+            name ..= (cfg.names and "  ·  " or "") .. math.floor(d + 0.5) .. " st"
+        end
+        if m.title.Text ~= name then m.title.Text = name end
+    end
+    m.base.Visible = cfg.health
+    if cfg.health then
+        local health = math.clamp(r.h.Health / math.max(1, r.h.MaxHealth), 0, 1)
+        if health ~= m.ratio then
+            m.bar.Size = U(health, -2 * health, 1, -2)
+            m.bar.BackgroundColor3 = theme.rose:Lerp(theme.jade, health)
+            m.ratio = health
+        end
+    end
+    return true
+end
+canvas = frame(gui, "SafeArea", px(0, 0), full)
+local function renderPlayers(now)
+    if not cfg.esp or now - app.lastDraw < 1 / cfg.hertz - 0.0005 then return end
+    app.lastDraw = now
+    local cam = World.CurrentCamera
+    local viewport = canvas.AbsoluteSize
+    local origin = cam and cam.CFrame.Position
+    if live(peers[me]) then origin = peers[me].root.Position end
+    for p, r in pairs(peers) do
+        if p ~= me then
+            local show = cam ~= nil
+                and viewport.X > 0
+                and viewport.Y > 0
+                and drawPlayer(r, cam, origin, viewport, now)
+            if r.marker then r.marker.frame.Visible = show end
+        end
+    end
+end
+
+local ui = { pages = {}, tabs = {}, items = {}, refresh = {}, current = 1 }
+local function button(parent, name, text, pos, size, color, ink, fn)
+    local b = make("TextButton", parent, {
+        Name = name,
+        Position = pos,
+        Size = size,
+        BackgroundColor3 = color or theme.bg,
+        BackgroundTransparency = color and 0 or 1,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = text,
+        TextColor3 = ink or theme.ink,
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    if color then round(b, 10) end
+    b.Activated:Connect(function()
+        if not app.dead then fn() end
+    end)
+    if color then
+        b.InputBegan:Connect(function(input)
+            if
+                input.UserInputType == Enum.UserInputType.Touch
+                or input.UserInputType == Enum.UserInputType.MouseButton1
+            then
+                animate(b, { BackgroundColor3 = color:Lerp(theme.ink, 0.12) }, 0.09)
+            end
+        end)
+        b.InputEnded:Connect(function()
+            animate(b, { BackgroundColor3 = color }, 0.16)
+        end)
+    end
+    return b
+end
+local function refresh()
+    ui.hasTools = not vi and #toolNames() > 0
+    for _, fn in ipairs(ui.refresh) do
+        fn()
+    end
+    if cfg.esp and not overlay.Enabled then app.lastDraw = -math.huge end
+    overlay.Enabled = cfg.esp
+end
+local function refreshWith(fn)
+    table.insert(ui.refresh, fn)
+    fn()
+end
+local function stop()
+    for _, flag in ipairs(flags) do
+        cfg[flag] = false
+    end
+    app.learnUntil = 0
+    pause()
+    refresh()
+    notify("All off", 2)
+end
+local function unload(fromDestroy)
+    if app.dead then return true end
+    if not fromDestroy and not release() and app.held then
+        stop()
+        if app.held then
+            notify("Release pending", 3)
+            return false
+        end
+    end
+    app.dead = true
+    disconnectAll(connections)
+    pause()
+    if app.held then warn("[Vesper] Roblox refused release. Check held input.") end
+    for _, r in pairs(peers) do
+        clearPeer(r)
+    end
+    overlay:Destroy()
+    if not fromDestroy then gui:Destroy() end
+    return true
+end
+exit.OnInvoke = function()
+    return unload(false)
+end
+listen(gui.Destroying, function()
+    unload(true)
+end)
+
+-- A layered dusk landscape made from UI primitives. No web images or loaders.
+local function dusk(parent)
+    local sky = frame(parent, "Dusk", px(0, 0), full, rgb(255, 255, 255), 13)
+    sky.ClipsDescendants = true
+    make("UIGradient", sky, {
+        Rotation = 8,
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, rgb(37, 34, 72)),
+            ColorSequenceKeypoint.new(0.39, rgb(68, 61, 126)),
+            ColorSequenceKeypoint.new(0.67, rgb(160, 105, 159)),
+            ColorSequenceKeypoint.new(1, rgb(52, 47, 105)),
+        }),
+    })
+    local art = frame(sky, "Horizon", U(0.30, 0, 0, 0), U(0.70, -7, 1, 0))
+    art.ClipsDescendants = true
+    for i = 1, 19 do
+        local x, y = (i * 37 % 97) / 100, (i * i * 17 % 39) + 4
+        local size = (i % 4 == 0) and 2 or 1
+        frame(art, "Star", U(x, 0, 0, y), px(size, size), theme.ink, 1, (i % 3) * 0.18)
+    end
+    for _, s in ipairs({ 64, 46, 34 }) do
+        local sun = frame(art, "Sun", U(0.5, 0, 0, 32), px(s, s), rgb(255, 225, 172), s, s == 34 and 0 or 0.88)
+        sun.AnchorPoint = Vector2.new(0.5, 0.5)
+        if s == 34 then gradient(sun, rgb(255, 252, 203), rgb(255, 139, 145), 90) end
+    end
+    for _, stripe in ipairs({
+        { 0.22, 29, 33 },
+        { 0.28, 33, 58 },
+        { 0.61, 19, 32 },
+        { 0.56, 22, 51 },
+        {
+            0.10,
+            25,
+            12,
+        },
+    }) do
+        frame(art, "Cloud", U(stripe[1], 0, 0, stripe[2]), px(stripe[3], 2), rgb(255, 213, 218), 2, 0.48)
+    end
+    local function peak(x, y, size, angle, color)
+        local tile = frame(art, "Ridge", U(x, 0, 0, y + size * 0.70), px(size, size), color, 2)
+        tile.AnchorPoint = Vector2.new(0.5, 0.5)
+        tile.Rotation = angle
+    end
+    for _, p in ipairs({ { 0.10, 47 }, { 0.25, 28 }, { 0.41, 40 }, { 0.62, 33 }, { 0.74, 22 }, { 0.92, 35 } }) do
+        peak(p[1], p[2], 108, 45, rgb(86, 67, 133))
+    end
+    for _, p in ipairs({
+        { 0.02, 52 },
+        { 0.18, 38 },
+        { 0.34, 48 },
+        { 0.52, 53 },
+        { 0.69, 39 },
+        { 0.82, 30 },
+        {
+            1,
+            45,
+        },
+    }) do
+        peak(p[1], p[2], 96, 45, rgb(47, 44, 91))
+    end
+    for _, p in ipairs({
+        { 0, 47 },
+        { 0.15, 56 },
+        { 0.29, 52 },
+        { 0.47, 61 },
+        { 0.65, 55 },
+        { 0.86, 40 },
+        {
+            0.99,
+            48,
+        },
+    }) do
+        peak(p[1], p[2], 86, 45, rgb(30, 31, 61))
+    end
+    local wash = frame(sky, "Shade", px(0, 0), full, rgb(29, 28, 58), 13)
+    make("UIGradient", wash, {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(0.30, 0.16),
+            NumberSequenceKeypoint.new(0.53, 1),
+            NumberSequenceKeypoint.new(0.75, 1),
+            NumberSequenceKeypoint.new(1, 0.19),
+        }),
+    })
+    return sky
+end
+local panel = frame(canvas, "Vesper", px(0, 0), px(464, 436), theme.bg, 18)
+panel.Active = true
+outline(panel, theme.violet, 0.60)
+local scaling = make("UIScale", panel, { Scale = 1 })
+local header = frame(panel, "Header", px(6, 6), U(1, -12, 0, 66))
+dusk(header)
+label(header, "Brand", "Vesper", px(14, 6), U(0.5, 0, 0, 31), 23, theme.ink, true)
+label(
+    header,
+    "Build",
+    "TSB   /   v" .. tostring(game.PlaceVersion),
+    px(15, 35),
+    U(0.5, 0, 0, 20),
+    12,
+    rgb(199, 195, 248),
+    true
+)
+local bar = frame(panel, "Sections", px(7, 74), U(1, -14, 0, 43))
+frame(bar, "Line", U(0, 2, 1, -1), U(1, -4, 0, 1), theme.line)
+local cursor = frame(bar, "Active", U(0, 7, 1, -3), U(0.25, -14, 0, 3), rgb(255, 255, 255), 3)
+gradient(cursor, theme.violet, theme.jade)
+local content = frame(panel, "Content", px(0, 120), U(1, 0, 1, -176))
+content.ClipsDescendants = true
+local footer = frame(panel, "Footer", U(0, 10, 1, -50), U(1, -20, 0, 42))
+button(footer, "Stop", "Stop", px(0, 0), px(59, 42), rgb(53, 34, 52), theme.rose, stop)
+local status = label(footer, "Status", "", px(65, 0), U(1, -178, 1, 0), 12, theme.muted, false, true)
+local pill = frame(canvas, "Dock", px(12, 44), px(183, 48), theme.bg, 15, 0.04)
+outline(pill, theme.violet, 0.32)
+pill.Visible = false
+local grip = frame(pill, "Grip", px(0, 0), px(36, 48))
+for i = 0, 1 do
+    for j = 0, 2 do
+        frame(grip, "Dot", px(12 + i * 7, 15 + j * 7), px(3, 3), theme.violet, 2)
+    end
+end
+local hint = label(pill, "MiniTitle", "Vesper", px(38, 4), px(97, 20), 14, theme.ink, true)
+local mini = label(pill, "State", "Ready", px(38, 23), px(97, 18), 12, theme.jade, false)
+local flightPad = frame(canvas, "Altitude", U(1, -60, 0.35, -42), px(52, 110))
+flightPad.Visible = false
+local function pad(name, text, y)
+    local b = button(flightPad, name, text, px(0, y), px(50, 50), theme.card, theme.jade, function() end)
+    b.TextSize = 22
+    outline(b, theme.jade, 0.5)
+    b.InputBegan:Connect(function(input)
+        if
+            canPlay()
+            and cfg.fly
+            and (
+                input.UserInputType == Enum.UserInputType.Touch
+                or input.UserInputType == Enum.UserInputType.MouseButton1
+            )
+        then
+            app.touches[name] = input
+        end
+    end)
+end
+pad("up", "▲", 0)
+pad("down", "▼", 58)
+local function setOpen(open)
+    if app.open == open then return end
+    app.open = open
+    app.drag = nil
+    if open then
+        app.pick = nil
+        pause()
+        app.learnUntil = 0
+        refresh()
+        pill.Visible, flightPad.Visible = false, false
+        panel.Visible = true
+        scaling.Scale = 0.93
+        animate(scaling, { Scale = 1 }, 0.23)
+    else
+        app.lastScan = -math.huge
+        app.noticeUntil = 0
+        if cfg.guard and not usable("Block") then
+            cfg.guard = false
+            notify("Block not bound")
+        end
+        if cfg.combo and not hasSequence(false) then
+            cfg.combo = false
+            notify("Combo not bound")
+        end
+        if cfg.farm and not hasSequence(true) then
+            cfg.farm = false
+            notify("Skill not bound")
+        end
+        app.mode = "Ready"
+        panel.Visible = false
+        pill.Visible = true
+        flightPad.Visible = cfg.fly and not app.pick
+        pill.Size = px(163, 48)
+        animate(pill, { Size = px(183, 48) })
+    end
+end
+button(pill, "Show", "", px(36, 0), px(99, 48), nil, nil, function()
+    setOpen(true)
+end)
+button(pill, "Stop", "■", px(138, 4), px(40, 40), rgb(53, 34, 52), theme.rose, function()
+    stop()
+    setOpen(true)
+end)
+button(footer, "Play", "Hide & play", U(1, -108, 0, 0), px(108, 42), theme.jade, theme.bg, function()
+    setOpen(false)
+end)
+local close = button(header, "Unload", "×", U(1, -47, 0, 12), px(40, 41), rgb(39, 35, 72), theme.ink, function()
+    unload(false)
+end)
+close.TextSize = 23
+local hide = button(header, "Minimize", "–", U(1, -91, 0, 12), px(40, 41), rgb(39, 35, 72), theme.ink, function()
+    setOpen(false)
+end)
+hide.TextSize = 22
+local dragArea = frame(header, "Drag", px(0, 0), U(1, -94, 1, 0))
+
+local function place(obj, x, y)
+    local extent = canvas.AbsoluteSize
+    local size = obj.Size
+    obj.Position = px(
+        math.clamp(x, 4, math.max(4, extent.X - size.X.Offset - 4)),
+        math.clamp(y, 4, math.max(4, extent.Y - size.Y.Offset - 4))
+    )
+end
+local function layout()
+    local view = canvas.AbsoluteSize
+    if view.X <= 0 or view.Y <= 0 then return end
+    app.drag = nil
+    local w, h = math.min(480, view.X - 12), math.min(480, view.Y - 12)
+    panel.Size = px(w, h)
+    local compact = h < 335
+    header.Size = U(1, -12, 0, compact and 56 or 66)
+    bar.Position = px(7, compact and 62 or 74)
+    content.Position = px(0, compact and 108 or 120)
+    content.Size = U(1, 0, 1, compact and -164 or -176)
+    flightPad.Position = U(1, -60, 0, math.max(5, math.floor(view.Y * 0.42) - 54))
+    if ui.positioned then
+        place(panel, panel.Position.X.Offset, panel.Position.Y.Offset)
+    else
+        place(panel, (view.X - w) / 2, (view.Y - h) / 2)
+    end
+    place(pill, pill.Position.X.Offset, pill.Position.Y.Offset)
+    local room = h + content.Size.Y.Offset
+    local gap = compact and 5 or 7
+    local count = math.max(1, math.floor((room - 4 + gap) / (44 + gap)))
+    local rowHeight = math.clamp(math.floor((room - 4 + gap) / count) - gap, 44, 54)
+    for i, tab in ipairs(ui.tabs) do
+        tab.TextSize = w < 355 and 12 or 14
+        local y = 4
+        for _, item in ipairs(ui.items[i]) do
+            local isGroup = item:IsA("TextLabel")
+            item.Position = px(isGroup and 15 or 10, y)
+            if isGroup then
+                y += 33
+            else
+                item.Size = U(1, -20, 0, rowHeight)
+                y += rowHeight + gap
+            end
+        end
+        ui.pages[i].CanvasSize = px(0, y + 2)
+    end
+end
+local function draggable(handle, obj)
+    handle.Active = true
+    handle.InputBegan:Connect(function(input)
+        local mouse = input.UserInputType == Enum.UserInputType.MouseButton1
+        if not app.drag and (mouse or input.UserInputType == Enum.UserInputType.Touch) then
+            app.drag = {
+                mouse = mouse,
+                first = input.Position,
+                object = obj,
+                source = input,
+                x = obj.Position.X.Offset,
+                y = obj.Position.Y.Offset,
+            }
+        end
+    end)
+end
+draggable(dragArea, panel)
+draggable(grip, pill)
+listen(Input.InputChanged, function(input)
+    local drag = app.drag
+    if
+        drag and (input == drag.source or (drag.mouse and input.UserInputType == Enum.UserInputType.MouseMovement))
+    then
+        local delta = input.Position - drag.first
+        if drag.object == panel then ui.positioned = true end
+        place(drag.object, drag.x + delta.X, drag.y + delta.Y)
+    end
+end)
+listen(Input.InputEnded, function(input)
+    if
+        app.drag
+        and (
+            input == app.drag.source or (app.drag.mouse and input.UserInputType == Enum.UserInputType.MouseButton1)
+        )
+    then
+        app.drag = nil
+    end
+    for name, held in pairs(app.touches) do
+        if
+            input == held
+            or (
+                held.UserInputType == Enum.UserInputType.MouseButton1
+                and input.UserInputType == Enum.UserInputType.MouseButton1
+            )
+        then
+            app.touches[name] = nil
+        end
+    end
+end)
+listen(canvas:GetPropertyChangedSignal("AbsoluteSize"), layout)
+
+local function switchPage(index)
+    ui.current = index
+    for i, page in ipairs(ui.pages) do
+        page.Visible = i == index
+        animate(ui.tabs[i], { TextColor3 = i == index and theme.ink or theme.muted })
+    end
+    local page = ui.pages[index]
+    page.Position = px(0, 9)
+    animate(page, { Position = px(0, 0) }, 0.23)
+    animate(cursor, { Position = U((index - 1) / 4, 7, 1, -3) }, 0.23)
+    refresh()
+end
+for index, title in ipairs({ "Combat", "Movement", "Visuals", "Autofarm" }) do
+    ui.tabs[index] = button(
+        bar,
+        title,
+        title,
+        U((index - 1) / 4, 0, 0, 0),
+        U(0.25, 0, 1, -3),
+        nil,
+        theme.muted,
+        function()
+            switchPage(index)
+        end
+    )
+    ui.items[index] = {}
+    ui.pages[index] = make("ScrollingFrame", content, {
+        Name = title,
+        Position = px(0, 0),
+        Size = full,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = theme.violet,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        CanvasSize = px(0, 0),
+        Visible = index == 1,
+        Active = true,
+        ClipsDescendants = true,
+    })
+end
+local function row(index, name, title, desc, space)
+    local rowFrame = frame(ui.pages[index], name, px(10, 0), U(1, -20, 0, 54), theme.card, 11)
+    label(rowFrame, "Title", title, U(0, 13, 0.5, -21), U(1, -space - 17, 0, 23), 15, theme.ink, true)
+    local detail =
+        label(rowFrame, "Description", desc, U(0, 13, 0.5, 0), U(1, -space - 17, 0, 21), 12, theme.muted)
+    table.insert(ui.items[index], rowFrame)
+    return rowFrame, detail
+end
+local function section(index, value)
+    local group = label(ui.pages[index], "Group", value, px(15, 0), U(1, -26, 0, 29), 12, theme.violet, true)
+    table.insert(ui.items[index], group)
+end
+local function toggle(index, key, title, desc, guard)
+    local card, detail = row(index, key, title, desc, 65)
+    local rail = frame(card, "Track", U(1, -57, 0.5, -13), px(44, 26), theme.line, 13)
+    local knob = frame(rail, "Thumb", px(4, 4), px(18, 18), theme.ink, 10)
+    local last
+    refreshWith(function()
+        local value = cfg[key]
+        if last ~= value then
+            animate(rail, { BackgroundColor3 = value and theme.jade or theme.line })
+            animate(
+                knob,
+                { Position = px(value and 22 or 4, 4), BackgroundColor3 = value and theme.bg or theme.ink }
+            )
+            last = value
+        end
+    end)
+    button(card, "Toggle", "", px(0, 0), full, nil, nil, function()
+        if not cfg[key] and guard and not guard() then return end
+        cfg[key] = not cfg[key]
+        if cfg[key] and (key == "fly" or key == "drive" or key == "farm") then
+            cfg.fly, cfg.drive, cfg.farm = key == "fly", key == "drive", key == "farm"
+        end
+        refresh()
+    end)
+    return detail
+end
+local function adjust(index, key, title, desc, lo, hi, step, suffix)
+    local card = row(index, key, title, desc, 150)
+    local value = label(card, "Value", "", U(1, -112, 0, 0), U(0, 64, 1, 0), 14, theme.jade, true, true)
+    local function bump(dir)
+        cfg[key] = math.clamp(cfg[key] + dir * step, lo, hi)
+        refresh()
+    end
+    button(card, "Minus", "−", U(1, -151, 0.5, -20), px(40, 40), theme.line, theme.ink, function()
+        bump(-1)
+    end)
+    button(card, "Plus", "+", U(1, -48, 0.5, -20), px(40, 40), theme.line, theme.ink, function()
+        bump(1)
+    end)
+    refreshWith(function()
+        value.Text = tostring(cfg[key]) .. (suffix or "")
+    end)
+end
+local function actionRow(index, name, title, desc, get, fn)
+    local card, detail = row(index, name, title, desc, 116)
+    local b = button(
+        card,
+        "Select",
+        "",
+        U(1, -118, 0.5, -20),
+        px(110, 40),
+        rgb(50, 45, 79),
+        theme.violet,
+        function()
+            fn()
+            refresh()
+        end
+    )
+    b.TextSize = 13
+    refreshWith(function()
+        b.Text = get()
+    end)
+    return detail
+end
+local function choice(index, key, title, desc, items)
+    actionRow(index, key, title, desc, function()
+        return items[cfg[key]]
+    end, function()
+        cfg[key] = cfg[key] % #items + 1
+    end)
+end
+local function switchBinding(action)
+    local current = binds[action]
+    if type(current) == "table" then
+        binds[action] = nil
+        return
+    end
+    local names = toolNames()
+    if not vi and #names == 0 then
+        binds[action] = nil
+        notify("No tools found")
+        return
+    end
+    if current == nil then
+        binds[action] = false
+        return
+    end
+    local i = current and table.find(names, current) or 0
+    binds[action] = names[i + 1]
+end
+local function labelBinding(action)
+    local name = binds[action]
+    if name == false then return "Off" end
+    if type(name) == "table" then
+        if not (vi and app.safeInput) then return "No touch" end
+        return usable(action) and "Touch" or "Remap"
+    end
+    if name then return (findTool(name) and "" or "? ") .. name end
+    if vi then return action == "Block" and "Key F" or (action == "M1" and "Click" or "Key " .. action) end
+    return "No input"
+end
+local function available(yes, text)
+    if not yes then notify(text, 4) end
+    return yes
+end
+local guardDetail = toggle(1, "guard", "Auto block", "", function()
+    return available(usable("Block"), "Bind a block tool")
+end)
+local comboDetail = toggle(1, "combo", "Auto combos", "", function()
+    return available(hasSequence(false), "Check bindings")
+end)
+toggle(1, "drive", "Auto driver", "Walk up and face the target")
+section(1, "GUARD")
+adjust(1, "guardRange", "Guard radius", "Studs", 5, 19, 1)
+adjust(1, "holdMs", "Block window", "After attack starts", 120, 720, 40, " ms")
+actionRow(1, "Learn", "Learn a swing", "Tap Learn, then attack once", function()
+    return "Learn  ·  " .. app.count
+end, function()
+    app.learnUntil = os.clock() + 7
+    setOpen(false)
+end)
+toggle(1, "strict", "Learned swings only", "Match actions learned this session", function()
+    return available(app.count > 0, "Learn a swing first")
+end)
+section(1, "ATTACKS")
+local chainNames = {}
+for i, v in ipairs(profile.combos) do
+    chainNames[i] = v.name
+end
+choice(1, "sequence", "Combo", "Tap to cycle", chainNames)
+adjust(1, "pace", "Combo pace", "Input timing", 70, 140, 10, "%")
+adjust(1, "reach", "Attack radius", "Studs", 4, 10, 1)
+section(1, "BINDINGS   /   TAP VALUES TO CYCLE TOOLS")
+local inputDetail = actionRow(1, "Input", "Virtual input", "", function()
+    return "Recheck"
+end, probeInput)
+for _, action in ipairs({ "Block", "M1", 1, 2, 3, 4 }) do
+    local name = type(action) == "number" and "Skill " .. action or (action == "M1" and "Punch" or "Block")
+    local bindingDetail = actionRow(1, "Bind" .. action, name, "", function()
+        return labelBinding(action)
+    end, function()
+        switchBinding(action)
+    end)
+    local map = button(bindingDetail.Parent, "MapTouch", "", px(0, 0), U(1, -120, 1, 0), nil, nil, function()
+        if not (vi and app.safeInput) then return end
+        app.pick = { action = action, name = name, expires = os.clock() + 9 }
+        setOpen(false)
+    end)
+    refreshWith(function()
+        local bind = binds[action]
+        map.Visible = vi ~= nil and app.safeInput
+        if type(bind) == "table" then
+            bindingDetail.Text = map.Visible
+                    and (usable(action) and ("Mapped to " .. bind.button.Name) or "Tap to remap")
+                or "Reset with value"
+        elseif type(bind) == "string" then
+            bindingDetail.Text = bind
+        else
+            bindingDetail.Text = map.Visible and "Tap here to map touch"
+                or (bind == false and "Disabled" or (vi and "Default control" or "Choose a tool"))
+        end
+        bindingDetail.TextColor3 = map.Visible and theme.violet or theme.muted
+    end)
+end
+refreshWith(function()
+    inputDetail.Text = vi and "Testing API detected" or "Unavailable on this client"
+    inputDetail.TextColor3 = vi and theme.jade or theme.peach
+    guardDetail.Text = not usable("Block") and "Needs a binding below"
+        or (cfg.strict and "Learned swings" or "Nearby actions facing you")
+    local sequence = {}
+    for _, step in ipairs(profile.combos[cfg.sequence].steps) do
+        if usable(step[1]) then table.insert(sequence, tostring(step[1])) end
+    end
+    comboDetail.Text = #sequence > 0 and table.concat(sequence, "  ·  ") or "Needs a binding below"
+end)
+
+toggle(2, "fly", "Flight", "Use the stick and altitude arrows")
+adjust(2, "flight", "Flight speed", "Studs per second", 10, 90, 4)
+toggle(2, "speed", "Speed", "Override walking speed")
+adjust(2, "walk", "Walk speed", "Studs per second", 8, 80, 4)
+toggle(2, "jump", "Jump", "Supports both jump modes")
+adjust(2, "height", "Jump height", "Studs", 5, 41, 2)
+toggle(2, "clip", "Noclip", "Includes the floor. Use with flight.")
+section(2, "FLIGHT, DRIVER AND AUTOFARM ARE EXCLUSIVE")
+
+toggle(3, "esp", "Player ESP", "Show other players in view")
+toggle(3, "boxes", "Corner boxes", "Projected character bounds")
+toggle(3, "names", "Names", "Display names")
+toggle(3, "health", "Health bars", "Current health below each box")
+toggle(3, "distance", "Distance", "Studs next to the name")
+choice(3, "palette", "Accent", "Target stays gold", { "Lagoon", "Iris", "Rose" })
+adjust(3, "maxDisplay", "Draw range", "Studs", 50, 600, 50)
+adjust(3, "hertz", "Refresh rate", "Maximum draws / s", 10, 60, 5, " Hz")
+
+local farmDetail = toggle(4, "farm", "Autofarm", "", function()
+    return available(hasSequence(true), "Bind a skill combo")
+end)
+actionRow(4, "Mode", "Target", "Skip allies and shields", function()
+    return cfg.lowest and "Low health" or "Nearest"
+end, function()
+    cfg.lowest = not cfg.lowest
+end)
+adjust(4, "gap", "Rear gap", "Studs, within reach", 3, 7, 1)
+adjust(4, "range", "Search range", "Also used by driver", 20, 300, 20)
+choice(4, "sequence", "Combo", "Shared with Combat", chainNames)
+refreshWith(function()
+    farmDetail.Text = hasSequence(true) and "Move behind and use the combo" or "Select and bind at least one skill"
+end)
+
+listen(Input.InputBegan, function(input)
+    local pick = app.pick
+    if not pick or os.clock() >= pick.expires or GuiService.MenuIsOpen or Input:GetFocusedTextBox() then return end
+    if
+        input.UserInputType ~= Enum.UserInputType.Touch
+        and input.UserInputType ~= Enum.UserInputType.MouseButton1
+    then
+        return
+    end
+    local point = Vector2.new(input.Position.X, input.Position.Y)
+    local button = touchControl(point)
+    if not button then return end
+    local offset = point - button.AbsolutePosition
+    local size = button.AbsoluteSize
+    if size.X <= 0 or size.Y <= 0 then return end
+    binds[pick.action] = {
+        button = button,
+        x = math.clamp(offset.X / size.X, 0.05, 0.95),
+        y = math.clamp(offset.Y / size.Y, 0.05, 0.95),
+    }
+    setOpen(true)
+    notify(pick.name .. " mapped")
+end)
+
+local function updateStatus(now)
+    if app.pick then
+        if now >= app.pick.expires then
+            setOpen(true)
+            notify("Mapping expired")
+        else
+            hint.Text = "Map " .. app.pick.name
+            mini.Text = "Tap button  " .. math.ceil(app.pick.expires - now)
+            mini.TextColor3 = theme.peach
+            return
+        end
+    end
+    local notice = app.noticeUntil > now
+    if app.open then
+        local count = 0
+        for _, k in ipairs(flags) do
+            if cfg[k] then
+                count += 1
+            end
+        end
+        local value = vi and "Virtual input" or (ui.hasTools and "Tools only" or "No input")
+        if count > 0 then value = tostring(count) .. " enabled" end
+        status.Text = notice and app.notice or value
+        status.TextColor3 = notice and theme.peach or theme.muted
+    else
+        local learning = app.learnUntil > now
+        hint.Text = learning and ("Learn  " .. math.ceil(app.learnUntil - now) .. "s") or "Vesper"
+        mini.Text = notice and app.notice or (not canPlay() and "Paused" or app.mode)
+        mini.TextColor3 = notice and theme.peach or theme.jade
+        flightPad.Visible = cfg.fly and app.running
+    end
+end
+local function focusLost()
+    if app.pick then setOpen(true) end
+    app.drag = nil
+    app.learnUntil = 0
+    pause()
+end
+listen(Input.WindowFocusReleased, function()
+    app.focused = false
+    focusLost()
+end)
+listen(Input.WindowFocused, function()
+    app.focused = true
+end)
+listen(Input.TextBoxFocused, focusLost)
+listen(GuiService.MenuOpened, focusLost)
+listen(me.CharacterRemoving, function()
+    focusLost()
+end)
+layout()
+switchPage(1)
+updateStatus(os.clock())
+local nextStatus = 0
+local function draw()
+    local now = os.clock()
+    renderPlayers(now)
+    if now >= nextStatus then
+        updateStatus(now)
+        nextStatus = now + 0.12
+    end
+end
+local function guarded(fn)
+    return function()
+        if app.dead then return end
+        local ok, err = pcall(fn)
+        if not ok then
+            warn("[Vesper] Stopping after runtime error", err)
+            unload(false)
+        end
+    end
+end
+listen(Run.PreSimulation, guarded(simulate))
+listen(Run.PreRender, guarded(draw))
